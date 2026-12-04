@@ -65,7 +65,7 @@ def link(text: str, url: str, new_tab: bool = False, tooltip=""):
 
 def icon(text: str, url: str, icon_str: str, tooltip: str):
     with link(text, url, tooltip=tooltip).classes("max-sm:hidden"):
-        ui.icon(icon_str).classes("text-3xl")
+        ui.icon(icon_str).style("font-size: 30px")
 
 
 def description():
@@ -75,7 +75,7 @@ def description():
         icon("", "/login", "sym_r_login", tooltip="Login")
         icon("", const.HOME_PAGE, "eva-github", tooltip="Star us on Github!")
 
-    desc = ui.label("A minimal habit tracking app without 'Goals'")
+    desc = ui.label("A simple habit tracking app without goals")
     desc.classes("text-lg text-center")
 
     with ui.row().classes("w-full grid grid-cols-1 sm:grid-cols-2 gap-3"):
@@ -113,7 +113,7 @@ def demo():
             "Make it <b>satisfying</b>: tracking can become its own form of reward",
         ]
         for reason in reasons:
-            ui.html(reason).style("font-size: 1rem; margin: 0px !important;")
+            ui.html(reason, sanitize=False).style("font-size: 1rem; margin: 0px !important;")
 
     with ui.grid(columns=3).classes("w-full gap-1"):
         for image in IMAGES:
@@ -128,15 +128,32 @@ def how_to_use():
             lambda: ui.navigate.to("/demo", new_tab=True)
         )
 
-    ui.html(YOUTUBE).classes("videowrapper")
+    ui.html(YOUTUBE, sanitize=False).classes("videowrapper")
+
+
+def why_user_love():
+    ui.label("Why users ❤️ BeaverHabits").classes("text-2xl font-bold")
+    comments = [
+        "I love this idea. I like the simplicity and the lack of ‘Goals’, which always trigger me.",
+        "Great job i like that is simple and aesthetic and not overwhelmed with soo much options.",
+        "Both this and Loop Habit Tracker are exactly what I was looking for. Well done. Oh, and dope choice of name. I also put a ton of time into that game, haha.",
+        "There are many habit-tracking tools out there, but the beauty of Beaver Habit Tracker is its amazing simplicity. It just runs on any browser on your PC or mobile, and it just does the job.",
+    ]
+
+    with ui.column().classes("w-full gap-1"):
+        for comment in comments:
+            # ui.label(f'> "{comment}"')
+            ui.markdown(f"> {comment}")
+
+        ui.markdown(f"> ...")
 
 
 def footer():
     with ui.row().classes("w-full"):
         ui.space()
-        link = lambda text, url: ui.link(text, url, True).classes("text-primary")
+        link = lambda text, url: ui.link(text, url, True)
         link("Wiki", "https://github.com/daya0576/beaverhabits/wiki")
-        link("Contact", "mailto:daya0576@gmail.com")
+        link("Contact", "mailto:hello@beaverhabits.com")
         link("Privacy Policy", "/privacy")
         link("Terms of Service", "/terms")
         ui.space()
@@ -145,7 +162,7 @@ def footer():
 async def landing_page() -> None:
     with ui.row().classes("max-w-2xl mx-auto w-full"):
         description()
-        for section in (demo, how_to_use):
+        for section in (demo, how_to_use, why_user_love):
             with ui.card().classes("w-full").props("flat"):
                 section()
 

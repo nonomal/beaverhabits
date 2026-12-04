@@ -2,7 +2,6 @@ import asyncio
 import calendar
 import datetime
 import os
-from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Optional, Self
@@ -12,11 +11,12 @@ from nicegui import app, events, ui
 from nicegui.element import Element
 from nicegui.elements.button import Button
 
-from beaverhabits import utils
-from beaverhabits.accessibility import index_badge_alternative_text
+from beaverhabits import utils, views
+from beaverhabits.accessibility import index_total_badge_alternative_text
 from beaverhabits.configs import TagSelectionMode, settings
 from beaverhabits.core.backup import backup_to_telegram
 from beaverhabits.core.completions import CStatus, get_habit_date_completion
+from beaverhabits.core.note import update_square_style_context
 from beaverhabits.frontend import icons
 from beaverhabits.frontend.javascript import force_checkbox_blur
 from beaverhabits.frontend.textarea import Textarea
@@ -27,12 +27,11 @@ from beaverhabits.storage.meta import get_root_path
 from beaverhabits.storage.storage import (
     EVERY_DAY,
     Backup,
-    CheckedRecord,
     Habit,
     HabitFrequency,
     HabitList,
-    HabitOrder,
     HabitStatus,
+    habits_by_tags as _habits_by_tags,
 )
 from beaverhabits.utils import (
     PERIOD_TYPE,
@@ -115,7 +114,32 @@ def menu_icon_item(*args, **kwargs):
     return menu_item.props('dense role="menuitem"')
 
 
-def habit_tick_dialog(record: CheckedRecord | None, label="Note"):
+def note_append_tag(note: str, chip: str):
+    tag = f"#{chip.strip()}"
+
+    if not note:
+        return tag
+    if tag in note:
+        return note
+
+    last_line = note.splitlines()[-1]
+    if last_line.startswith("#"):
+        return f"{note} {tag}"
+    return f"{note}\n\n{tag}"
+
+
+async def habit_tick_dialog(habit: Habit, day: datetime.date):
+    record = habit.record_by(day)
+
+    today = await utils.get_user_today_date()
+
+    # if one week ago or earlier, show date label
+    if (day + datetime.timedelta(days=10)) > today:
+        start = min(habit.ticked_days, default=day)
+        label = utils.format_date_difference(start, day)
+    else:
+        label = f"{(today - day).days} days ago"
+
     with ui.dialog() as dialog, ui.card().props("flat") as card:
         dialog.props('backdrop-filter="blur(4px)"')
         card.classes("w-[640px]")
@@ -133,32 +157,40 @@ def habit_tick_dialog(record: CheckedRecord | None, label="Note"):
             t.style("font-size: 14px;")
 
             with ui.row():
-                ui.button("Yes", on_click=lambda: dialog.submit((True, t.value))).props(
-                    "flat"
-                )
-                ui.button("No", on_click=lambda: dialog.submit((False, t.value))).props(
-                    "flat"
-                )
+                # default options: yes, no
+                # custom options: skip, mark, star, #hex_color, ...
+                # Fall back to user's default chips if habit has no custom chips
+                chips = habit.chips
+                if not chips:
+                    chips = views.get_default_chips()
+                for chip in chips:
+                    display = value = chip
+                    if ":" in chip:
+                        display, value = chip.split(":", 1)
 
-    return dialog, t
-
-
-async def note_tick(habit: Habit, day: datetime.date) -> bool | None:
-    start = min(habit.ticked_days, default=day)
-    dialog_label = utils.format_date_difference(start, day)
-
-    record = habit.record_by(day)
-    dialog, t = habit_tick_dialog(record, label=dialog_label)
+                    ui.button(
+                        display, on_click=lambda c=value: dialog.submit((c, t.value))
+                    ).props("flat")
 
     # Realtime saving
     async def t_value_change(e: events.ValueChangeEventArguments):
         if record:
-
             if abs(len(e.value) - len(record.text)) < 24:
                 return
         await habit.tick(day, record.done if record else False, e.value)
 
     t.on_value_change(t_value_change)
+
+    return dialog
+
+
+async def note_tick(
+    habit: Habit,
+    day: datetime.date,
+    dialog: ui.dialog | None = None,
+) -> bool | None:
+    if not dialog:
+        dialog = await habit_tick_dialog(habit, day)
 
     # Form submit
     logger.info(f"Waiting for dialog {habit}...")
@@ -169,9 +201,24 @@ async def note_tick(habit: Habit, day: datetime.date) -> bool | None:
     if result is None:
         return
 
-    yes, text = result
-    record = await habit.tick(day, yes, text)
-    logger.info(f"Habit ticked: {day} {yes}, note: {text}")
+    chip, text = result
+    yes = False if chip.strip().lower() == "no" else True
+    note = text
+
+    # Apply default chips mapping (e.g. "skip" -> "#amber #skip")
+    chips_mapping = views.get_default_chips_mapping()
+    mapped_tag = chips_mapping.get(chip.strip())
+    if mapped_tag:
+        # Mapping value is raw text (e.g. "#amber #skip"), append directly
+        for tag in mapped_tag.split():
+            tag_clean = tag.lstrip("#").strip()
+            if tag_clean:
+                note = note_append_tag(note, tag_clean)
+    elif chip.strip().lower() not in ("yes", "no"):
+        note = note_append_tag(text, chip)
+
+    record = await habit.tick(day, yes, note)
+    logger.info(f"Habit ticked: {day}, {chip} -> {yes}, note: {text} -> {note}")
 
     return record.done
 
@@ -214,7 +261,7 @@ class HabitCheckBox(ui.checkbox):
         # Click Event
         self.on("click", self._click_event)
 
-        # Touch and hold event
+        # Press and hold event
         # Sequence of events: https://ui.toast.com/posts/en_20220106
         # 1. Mouse click: mousedown -> mouseup -> click
         # 2. Touch click: touchstart -> touchend -> mousemove -> mousedown -> mouseup -> click
@@ -239,13 +286,12 @@ class HabitCheckBox(ui.checkbox):
         logger.debug(f"Refresh: {self.day}, {self.value}")
         if not self.row_refresh:
             return
-        if not self.habit.period:
-            return
-        if self.habit.period == EVERY_DAY:
-            return
 
-        # Do refresh the total row
-        self.row_refresh()
+        if self.habit.period and self.habit.period != EVERY_DAY:
+            self.row_refresh()
+
+        if settings.INDEX_SHOW_HABIT_STREAK:
+            self.row_refresh()
 
     async def _mouse_down_event(self, e):
         logger.info(f"Down event: {self.day}, {e.args.get('type')}")
@@ -257,7 +303,6 @@ class HabitCheckBox(ui.checkbox):
         except asyncio.TimeoutError:
             # Long press diaglog
             value = await note_tick(self.habit, self.day)
-
             if value is not None:
                 self.value = value
                 self._refresh()
@@ -350,14 +395,22 @@ class HabitNameInput(ui.input):
             self.on("keydown.enter", self._on_keydown_enter)
 
     async def _on_keydown_enter(self):
+        # Keep the rejected text so the user can correct it.
+        if self._validate(self.value):
+            return
         await self._save(self.value)
-        ui.notify("Habit name saved")
 
     async def _on_blur(self):
+        # Discard a rejected edit and restore the saved name.
+        if self._validate(self.value):
+            self.value = self.encode_name(self.habit)
+            return
         await self._save(self.value)
 
+    @plan.pro_required("Update pro to edit habit name and tags")
     async def _save(self, value: str):
         name, tags = self.decode_name(value)
+
         self.habit.name = name
         logger.info(f"Habit Name changed to {name}")
         self.habit.tags = tags
@@ -370,7 +423,8 @@ class HabitNameInput(ui.input):
                 self.refresh()
 
     def _validate(self, value: str) -> Optional[str]:
-        if not value:
+        name, _ = self.decode_name(value or "")
+        if not name.strip():
             return "Name is required"
         if len(value) > 50:
             return "Too long"
@@ -600,10 +654,11 @@ class CalendarCheckBox(ui.checkbox):
         refresh: Callable | None = None,
     ) -> None:
         self.habit = habit
+        self.record = habit.record_by(day)
         self.day = day
         self.status = status
         self.refresh = refresh
-        super().__init__("", value=self.ticked)
+        super().__init__("", value=bool(self.record and self.record.done))
 
         self.classes("inline-block")
         self.props("dense")
@@ -611,41 +666,62 @@ class CalendarCheckBox(ui.checkbox):
         self.props(f'unchecked-icon="{unchecked_icon}"')
         self.props(f'checked-icon="{checked_icon}"')
 
-        self.on_value_change(self._async_click_task)
         if readonly:
-            self.on("mousedown.prevent", lambda: True)
-            self.on("touchstart.prevent", lambda: True)
-
-        # Hold on event flag
-        self.props(f'data-long-press-delay="{PRESS_DELAY}"')
-        self.on("long-press", self._async_long_press_task)
-
-    @property
-    def ticked(self) -> bool:
-        record = self.habit.ticked_data.get(self.day)
-        return bool(record and record.done)
+            self.disable()
+            self.style("opacity: 1 !important")
+        else:
+            # Click event
+            self.on_value_change(self._async_click_task)
+            # Hold on event
+            self.props(f'data-long-press-delay="{PRESS_DELAY}"')
+            self.on("long-press", self._async_long_press_task)
 
     def _icon_svg(self):
+        # Customize icon colors
         unchecked_text_color = checked_text_color = "rgb(255,255,255)"
         unchecked_color, checked_color = "rgb(54,54,54)", icons.PRIMARY_COLOR
-        if CStatus.PERIOD_DONE in self.status:
-            # Normalization + Linear Interpolation
-            unchecked_color = "rgb(40,87,141)"
-
         dark = get_user_dark_mode()
         if dark == False:
             unchecked_color = "rgb(222,222,222)"
             unchecked_text_color = "rgb(100,100,100)"
 
+        # Period done -> Normalization + Linear Interpolation
+        if CStatus.PERIOD_DONE in self.status:
+            if dark:
+                unchecked_color = "rgb(40,87,141)"
+            else:
+                # Interpolation with .25
+                unchecked_color = "rgb(201,213,226)"
+
+        unchecked_style, checked_style = dict(
+            fill_color=unchecked_color,
+            bg_color=unchecked_color,
+            text=self.day.day,
+            text_color=unchecked_text_color,
+            decoration="",
+            mask_height=0,
+        ), dict(
+            fill_color=checked_color,
+            bg_color=unchecked_color,
+            text=self.day.day,
+            text_color=checked_text_color,
+            decoration="",
+            mask_height=0,
+        )
+
+        # Customize icon text decoration
+        if self.record and (text := self.record.text):
+            words = text.split()
+            tags = [
+                word[1:] for word in words if word.startswith("#") and len(word) > 1
+            ]
+
+            # update_square_style_context(tags, unchecked_style)
+            update_square_style_context(tags, checked_style)
+
         return (
-            icons.SQUARE.format(
-                color=unchecked_color,
-                text=self.day.day,
-                text_color=unchecked_text_color,
-            ),
-            icons.SQUARE.format(
-                color=checked_color, text=self.day.day, text_color=checked_text_color
-            ),
+            icons.get_or_create_square_svg(**unchecked_style),
+            icons.get_or_create_square_svg(**checked_style),
         )
 
     async def _async_click_task(self, e: events.ValueChangeEventArguments):
@@ -762,23 +838,66 @@ def habit_history(today: datetime.date, habit: Habit, total_months: int = 13):
     echart.classes("h-40")
 
 
+class HabitStreakBadge(ui.badge):
+    def __init__(self, today: datetime.date, habit: Habit) -> None:
+        super().__init__()
+        self.set_text(self.streak_text(today, habit))
+
+    def streak_text(self, today: datetime.date, habit: Habit) -> str:
+        NO_STREAK = "0"
+        NO_PERIOD = "-"
+
+        if habit.period:
+            streaks = compose_habit_streaks(today, habit)
+
+            if streaks == None:
+                return NO_STREAK
+
+            streaks_data = streaks["data"]
+            if len(streaks_data) <= 0:
+                return NO_STREAK
+
+            return str(streaks_data[-1])
+        else:
+            return NO_PERIOD
+
+
 class HabitTotalBadge(ui.badge):
     def __init__(self, habit: Habit) -> None:
         super().__init__()
         self.bind_text_from(habit, "ticked_days", backward=lambda x: str(len(x)))
 
-class IndexBadge(HabitTotalBadge):
-    def __init__(self, today: datetime.date, habit: Habit) -> None:
-        super().__init__(habit)
+
+class IndexBadge(ui.badge):
+    def __init__(self) -> None:
+        super().__init__()
         self.props("color=grey-9 rounded transparent")
         self.style("font-size: 80%; font-weight: 500")
+
+
+class IndexStreakBadge(HabitStreakBadge, IndexBadge):
+    def __init__(self, today: datetime.date, habit: Habit) -> None:
+        super().__init__(today, habit)
 
         # Accessibility
         ticked_days = habit.ticked_days
         self.props(
             f' tabindex="0" '
             f'aria-label="total completion: {len(ticked_days)};'
-            f'{index_badge_alternative_text(today, habit)}"'
+            f'{index_total_badge_alternative_text(today, habit)}"'
+        )
+
+
+class IndexTotalBadge(HabitTotalBadge, IndexBadge):
+    def __init__(self, today: datetime.date, habit: Habit) -> None:
+        super().__init__(habit)
+
+        # Accessibility
+        ticked_days = habit.ticked_days
+        self.props(
+            f' tabindex="0" '
+            f'aria-label="total completion: {len(ticked_days)};'
+            f'{index_total_badge_alternative_text(today, habit)}"'
         )
 
 
@@ -819,7 +938,7 @@ def habit_notes(habit: Habit, limit: int = 10):
             ) as entry:
                 with ui.column().classes("gap-0"):
                     try:
-                        ui.html(text)
+                        ui.html(text, sanitize=False)
                     except Exception as e:
                         ui.label(f"Error rendering note: {e}").classes("text-red-500")
 
@@ -827,7 +946,7 @@ def habit_notes(habit: Habit, limit: int = 10):
                 entry.on("dblclick", lambda _, d=record.day: on_dblclick(habit, d))
 
 
-def habit_streak(today: datetime.date, habit: Habit):
+def compose_habit_streaks(today: datetime.date, habit: Habit):
     status = get_habit_date_completion(habit, today.replace(year=today.year - 1), today)
     dates = sorted(status.keys(), reverse=True)
     if len(dates) <= 1:
@@ -848,6 +967,17 @@ def habit_streak(today: datetime.date, habit: Habit):
     else:
         months.insert(0, dates[-1])
         data.insert(0, streak_count)
+
+    return {"months": months, "data": data}
+
+
+def habit_streak(today: datetime.date, habit: Habit):
+    streaks = compose_habit_streaks(today, habit)
+    if streaks == None:
+        return
+
+    months = streaks["months"]
+    data = streaks["data"]
 
     # draw the graph
     months = [x.strftime("%d/%m") for x in months]
@@ -967,22 +1097,36 @@ def tag_filter_component(active_habits: list[Habit], refresh: Callable):
         )
 
 
-def habits_by_tags(active_habits: list[Habit]) -> dict[str, list[Habit]]:
-    all_tags = get_all_tags(active_habits)
-    if not all_tags:
-        return {"": active_habits}
+def filter_habits_with_tags(active_habits: list[Habit]) -> list[Habit]:
+    # disable tag filter if no tags
+    if all(not habit.tags for habit in active_habits):
+        return active_habits
 
-    all_tags.append("Others")
+    # if no tags selected, return all habits
+    selected_tags = TagManager.get_all()
+    if not selected_tags:
+        return active_habits
 
-    habits = OrderedDict()
-    # with tags
+    # filter habits by selected tags
+    filtered_habits = []
     for habit in active_habits:
-        for tag in habit.tags:
-            habits.setdefault(tag, []).append(habit)
-    # without tags
-    habits["Others"] = [h for h in active_habits if not h.tags]
+        if not habit.tags and "Others" in selected_tags:
+            filtered_habits.append(habit)
+            continue
 
-    return habits
+        for tag in habit.tags:
+            if tag in selected_tags:
+                filtered_habits.append(habit)
+                break
+
+    if not filtered_habits:
+        return active_habits
+
+    return filtered_habits
+
+
+def habits_by_tags(active_habits: list[Habit]) -> dict[str, list[Habit]]:
+    return _habits_by_tags(active_habits)
 
 
 class TagChip(ui.chip):
@@ -1113,11 +1257,21 @@ def habit_edit_dialog(habit: Habit) -> ui.dialog:
 
         return True
 
+    def try_update_chips() -> None:
+        # If habit had no custom chips and user didn't change the defaults, skip update
+        if not habit.chips:
+            default_chips = views.get_default_chips()
+            if chips.value == default_chips:
+                return
+        habit.chips = chips.value
+        logger.info(f"Habit chips changed to {habit.chips}")
+
     async def save() -> None:
         if habit not in habit.habit_list.habits:
             await habit.habit_list.add(habit.name, tags=habit.tags)
 
         try_update_period()
+        try_update_chips()
 
         dialog.submit(True)
 
@@ -1125,10 +1279,11 @@ def habit_edit_dialog(habit: Habit) -> ui.dialog:
         period_type.value = EVERY_DAY.period_type
         period_count.value = str(EVERY_DAY.period_count)
         target_count.value = str(EVERY_DAY.target_count)
+        chips.value = views.get_default_chips()
 
     with ui.dialog() as dialog, ui.card().props("flat") as card:
         dialog.props('backdrop-filter="blur(4px)"')
-        card.classes("w-5/6 max-w-64")
+        card.classes("w-5/6 max-w-96")
 
         with ui.column().classes("w-full"):
             habit_name_input = HabitNameInput(habit, label="Name")
@@ -1144,6 +1299,20 @@ def habit_edit_dialog(habit: Habit) -> ui.dialog:
                 period_type = ui.select(
                     PERIOD_TYPES_FOR_HUMAN, value=p.period_type, label=" "
                 ).props("dense")
+
+            # Steak status shortcut
+            with ui.row().classes("items-center w-full no-wrap"):
+                chips_value = habit.chips or views.get_default_chips()
+                chips = ui.input_chips(
+                    "Completion Status",
+                    value=chips_value,
+                    new_value_mode="add-unique",
+                ).classes("flex-grow")
+                ui.icon("help_outline", size="xs").classes(
+                    "cursor-pointer opacity-30 hover:opacity-80"
+                ).style("margin-top: 20px").tooltip("Edit default completion status").on(
+                    "click", lambda: redirect("completion-status")
+                )
 
             with ui.row():
                 ui.button("Save", on_click=save).props("flat dense")
@@ -1178,7 +1347,7 @@ def auth_forgot_password(email_input: ui.input, reset: Callable):
 
 
 def auth_email(value: str | None = None):
-    email = ui.input("email").classes("w-full")
+    email = ui.input("Email").classes("w-full")
     if value:
         email.value = value
     return email

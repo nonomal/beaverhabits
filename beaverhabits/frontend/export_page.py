@@ -1,7 +1,6 @@
 from nicegui import ui
 
 from beaverhabits import const, views
-from beaverhabits.app.auth import user_deletion
 from beaverhabits.app.db import User
 from beaverhabits.frontend.components import compat_card, habit_backup_dialog
 from beaverhabits.frontend.layout import layout
@@ -40,8 +39,8 @@ def delete_account(habit_list: HabitList, user: User):
             f"⚠️ Warning: Account {user.email} will be permanently deleted. This action cannot be reversed."
         )
         with ui.row():
-            ui.button("Yes", on_click=lambda: dialog.submit("Yes"))
-            ui.button("No", on_click=lambda: dialog.submit("No"))
+            ui.button("Yes", on_click=lambda: dialog.submit(True))
+            ui.button("No", on_click=lambda: dialog.submit(False))
 
     export_json = lambda: views.export_user_habit_list(habit_list, user.email)
 
@@ -52,7 +51,7 @@ def delete_account(habit_list: HabitList, user: User):
 
         await export_json()
 
-        await user_deletion(user)
+        await views.delete_user_account(user)
 
         ui.navigate.reload()
 

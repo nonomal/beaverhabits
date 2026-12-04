@@ -2,6 +2,7 @@ import asyncio
 import datetime
 import json
 import random
+import re
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -14,6 +15,7 @@ from beaverhabits.app.auth import (
     user_create,
     user_create_reset_token,
     user_create_token,
+    user_archive,
     user_get_by_email,
     user_reset_password,
 )
@@ -30,6 +32,10 @@ from beaverhabits.storage.storage import Habit, HabitList, HabitListBuilder, Hab
 from beaverhabits.utils import generate_short_hash, ratelimiter, send_email
 
 user_storage = get_user_dict_storage()
+
+
+def dummy_empty_habit_list() -> DictHabitList:
+    return DictHabitList({"habits": []})
 
 
 def dummy_habit_list(days: list[datetime.date]):
@@ -95,31 +101,39 @@ async def get_user_habit(user: User, habit_id: str) -> Habit:
     return habit
 
 
-async def create_user_habit(user: User, name: str) -> str:
-    habit_list = await get_user_habit_list(user)
-    return await habit_list.add(name)
-
-
 async def remove_user_habit(user: User, habit: Habit) -> None:
     habit_list = await get_user_habit_list(user)
     await habit_list.remove(habit)
 
 
-async def get_or_create_user_habit_list(
-    user: User, days: list[datetime.date]
-) -> HabitList:
+async def get_or_create_user_habit_list(user: User, habit_list: HabitList) -> HabitList:
     try:
         return await get_user_habit_list(user)
     except HTTPException:
         logger.warning(f"Failed to load habit list for user {user.email}")
 
     logger.info(f"Creating dummy habit list for user {user.email}")
-    await user_storage.init_user_habit_list(user, dummy_habit_list(days))
+    await user_storage.init_user_habit_list(user, habit_list)
 
-    habit_list = await get_user_habit_list(user)
-    if habit_list is None:
-        raise Exception("Panic! Failed to load habit list")
-    return habit_list
+    return await get_user_habit_list(user)
+
+
+async def delete_user_account(user: User) -> None:
+    """Delete personal data and retain only an anonymous, disabled tombstone."""
+    await user_storage.delete_user_habit_list(user)
+    await crud.delete_user_api_token(user)
+    await crud.delete_user_identity(user.email)
+    await crud.delete_user_owned_data(user)
+    await user_archive(user)
+
+
+async def admin_delete_user_account(email: str) -> bool:
+    """Delete the account registered with email; return False if none exists."""
+    user = await user_get_by_email(email.strip())
+    if user is None:
+        return False
+    await delete_user_account(user)
+    return True
 
 
 async def export_user_habit_list(habit_list: HabitList, user_identify: str) -> bool:
@@ -150,6 +164,9 @@ async def login_user(user: User) -> None:
     token = await user_create_token(user)
     if token is not None:
         app.storage.user.update({"auth_token": token})
+        logger.info(f"User {user.email} logged in successfully, token: {token[:4]}***")
+
+    await cache_user_configs(user)
 
 
 async def register_user(email: str, password: str = "") -> User:
@@ -157,7 +174,8 @@ async def register_user(email: str, password: str = "") -> User:
     user = await user_create(email=email, password=password)
     # Create a dummy habit list for the new users
     days = [datetime.date.today() - datetime.timedelta(days=i) for i in range(30)]
-    await get_or_create_user_habit_list(user, days)
+    habit_list = dummy_habit_list(days)
+    await get_or_create_user_habit_list(user, habit_list)
     logger.info(f"User {email} registered successfully")
     return user
 
@@ -249,12 +267,16 @@ async def reset_password(user: User, password: str) -> None:
 @dataclass
 class UserConfigs:
     custom_css: str | None = None
+    default_chips: list[str] | None = None
+    default_chips_mapping: dict[str, str] | None = None
 
 
 async def get_user_configs(user: User) -> UserConfigs:
     configs = await crud.get_user_configs(user) or {}
     return UserConfigs(
         custom_css=configs.get("css", None),
+        default_chips=configs.get("default_chips", None),
+        default_chips_mapping=configs.get("default_chips_mapping", None),
     )
 
 
@@ -263,11 +285,19 @@ async def cache_user_configs(user: User) -> None:
     app.storage.user.update(
         {
             "custom_css": configs.custom_css or "",
+            "default_chips": configs.default_chips or [],
+            "default_chips_mapping": configs.default_chips_mapping or {},
         }
     )
 
 
+def sanitize_css(css: str) -> str:
+    """Strip any HTML tags from user-supplied CSS to prevent XSS via </style> injection."""
+    return re.sub(r"<[^>]*>", "", css)
+
+
 async def update_custom_css(user: User, css: str) -> None:
+    css = sanitize_css(css)
     app.storage.user["custom_css"] = css
 
     await crud.update_user_configs(
@@ -278,7 +308,33 @@ async def update_custom_css(user: User, css: str) -> None:
     )
 
 
-async def apply_theme_style() -> None:
+def get_default_chips() -> list[str]:
+    return app.storage.user.get(
+        "default_chips", settings.DEFAULT_COMPLETION_STATUS_LIST
+    )
+
+
+def get_default_chips_mapping() -> dict[str, str]:
+    return app.storage.user.get("default_chips_mapping", {})
+
+
+async def update_default_chips(
+    user: User | None, chips: list[str], mapping: dict[str, str]
+) -> None:
+    app.storage.user["default_chips"] = chips
+    app.storage.user["default_chips_mapping"] = mapping
+
+    if user:
+        await crud.update_user_configs(
+            user,
+            {
+                "default_chips": chips,
+                "default_chips_mapping": mapping,
+            },
+        )
+
+
+def apply_theme_style() -> None:
     try:
         custom_css = app.storage.user.get("custom_css", "")
     except Exception as e:
@@ -286,5 +342,30 @@ async def apply_theme_style() -> None:
         return None
 
     if custom_css:
-        ui.add_head_html(f"<style>{custom_css}</style>")
+        ui.add_head_html(f"<style>{sanitize_css(custom_css)}</style>")
         logger.info(f"Applied custom CSS...")
+
+
+async def promote_user_to_pro(email: str, pro: bool = True) -> None:
+    customer = await crud.get_or_create_user_identity(email, email, "", {})
+    await crud.update_user_identity(customer.email, {}, activate=pro)
+
+
+async def set_user_cookies(user: User) -> None:
+    """Set user-related cookies for cross-app usage via JavaScript."""
+    if settings.ENABLE_PLAN is False:
+        return
+
+    async def set_cookies_task():
+        # Set email cookie (add more properties as needed)
+        ui.run_javascript(
+            f'document.cookie = "email={user.email}; path=/; SameSite=Lax";'
+        )
+
+        customer = await crud.get_user_identity(user.email)
+        is_pro = customer.activated if customer else False
+        ui.run_javascript(
+            f'document.cookie = "is_pro={str(is_pro).lower()}; path=/; SameSite=Lax";'
+        )
+
+    ui.timer(0.1, set_cookies_task, once=True)

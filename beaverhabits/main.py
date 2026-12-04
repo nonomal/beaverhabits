@@ -18,6 +18,12 @@ logger.info("Starting BeaverHabits...")
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Validate configuration
+    if settings.REQUIRE_ADMIN_FOR_REGISTRATION and not settings.ADMIN_EMAIL:
+        raise RuntimeError(
+            "ADMIN_EMAIL must be set when REQUIRE_ADMIN_FOR_REGISTRATION is enabled"
+        )
+
     # Enable warning msg
     if settings.DEBUG:
         logger.info("Debug mode enabled")
@@ -45,16 +51,33 @@ init_auth_routes(app)
 init_api_routes(app)
 if settings.ENABLE_PLAN:
     from beaverhabits.plan.paddle import init_paddle_routes
+    from beaverhabits.routes.astro import init_astro_routes
 
+    init_astro_routes(app)
     init_paddle_routes(app)
+
 init_gui_routes(app)
 
 
 if settings.SENTRY_DSN:
     logger.info("Setting up Sentry...")
     import sentry_sdk
+    from sentry_sdk.integrations.fastapi import FastApiIntegration
+    from sentry_sdk.integrations.loguru import LoguruIntegration
+    from sentry_sdk.integrations.starlette import StarletteIntegration
 
-    sentry_sdk.init(settings.SENTRY_DSN, send_default_pii=True)
+    # Auto-enabled integrations (anthropic, aiohttp, httpx, sqlalchemy, ...)
+    # cost ~25 MB RSS per worker; enable only the ones we rely on.
+    sentry_sdk.init(
+        settings.SENTRY_DSN,
+        send_default_pii=True,
+        auto_enabling_integrations=False,
+        integrations=[
+            StarletteIntegration(),
+            FastApiIntegration(),
+            LoguruIntegration(),
+        ],
+    )
 
 
 @app.middleware("http")

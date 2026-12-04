@@ -1,8 +1,9 @@
 import io
+import time
 from typing import Annotated, Optional
 
 from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, status
-from fastapi.responses import RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from nicegui import Client, app, ui
 
 from beaverhabits import const, views
@@ -17,7 +18,7 @@ from beaverhabits.app.dependencies import (
     get_reset_user,
 )
 from beaverhabits.configs import settings
-from beaverhabits.frontend import javascript, paddle_page
+from beaverhabits.frontend import paddle_page
 from beaverhabits.frontend.add_page import add_page_ui
 from beaverhabits.frontend.admin import admin_page
 from beaverhabits.frontend.components import (
@@ -30,24 +31,65 @@ from beaverhabits.frontend.components import (
 from beaverhabits.frontend.export_page import export_page
 from beaverhabits.frontend.habit_page import habit_page_ui
 from beaverhabits.frontend.import_page import import_ui_page
-from beaverhabits.frontend.index_page import index_page_ui
+from beaverhabits.frontend.index_page import (
+    index_page_ui,
+    refresh_habit_list_when_today_changes,
+)
 from beaverhabits.frontend.layout import custom_headers, redirect
+from beaverhabits.frontend.chip_sets_page import chip_sets_page
 from beaverhabits.frontend.order_page import order_page_ui
 from beaverhabits.frontend.settings_page import settings_page
+from beaverhabits.frontend.stats_page import stats_page_ui
 from beaverhabits.frontend.streaks import heatmap_page
+from beaverhabits.frontend.tokens_page import tokens_page
 from beaverhabits.logger import logger
+from beaverhabits.routes.google_one_tap import google_one_tap_login
 from beaverhabits.storage import image_storage
 from beaverhabits.storage.meta import GUI_ROOT_PATH
 from beaverhabits.utils import dummy_days, fetch_user_dark_mode, get_user_today_date
 
 UNRESTRICTED_PAGE_ROUTES = ("/login", "/register")
+SESSION_REFRESH_KEY = "refreshed_at"
+STATIC_PATH_PREFIXES = ("/_nicegui/", "/statics/")
 
 
-@ui.page("/demo")
+def maybe_refresh_session(
+    request: Request,
+    *,
+    now: int | None = None,
+    refresh_interval: int | None = None,
+) -> bool:
+    if request.url.path.startswith(STATIC_PATH_PREFIXES):
+        return False
+    if "session" not in request.scope:
+        return False
+    interval = (
+        settings.NICEGUI_SESSION_REFRESH_INTERVAL_SECONDS
+        if refresh_interval is None
+        else refresh_interval
+    )
+    if interval <= 0:
+        return False
+    current_time = int(time.time()) if now is None else now
+    last_refreshed = request.session.get(SESSION_REFRESH_KEY)
+    if (
+        isinstance(last_refreshed, (int, float))
+        and current_time - last_refreshed < interval
+    ):
+        return False
+    request.session[SESSION_REFRESH_KEY] = current_time
+    return True
+
+
+@ui.page("/demo", title="Live Demo - Beaver Habit Tracker")
 async def demo_index_page() -> None:
     days = await dummy_days(settings.INDEX_HABIT_DATE_COLUMNS)
     habit_list = views.get_or_create_session_habit_list(days)
     index_page_ui(days, habit_list)
+    refresh_habit_list_when_today_changes(days, habit_list)
+
+    # Google One Tap Login
+    google_one_tap_login()
 
 
 @ui.page("/demo/add")
@@ -55,6 +97,14 @@ async def demo_add_page() -> None:
     days = await dummy_days(settings.INDEX_HABIT_DATE_COLUMNS)
     habit_list = views.get_or_create_session_habit_list(days)
     add_page_ui(habit_list)
+
+
+@ui.page("/demo/stats")
+async def demo_stats_page() -> None:
+    days = await dummy_days(settings.INDEX_HABIT_DATE_COLUMNS)
+    habit_list = views.get_or_create_session_habit_list(days)
+    today = await get_user_today_date()
+    stats_page_ui(today, habit_list)
 
 
 @ui.page("/demo/order")
@@ -85,6 +135,11 @@ async def demo_habit_page_heatmap(habit_id: str) -> None:
     heatmap_page(today, habit)
 
 
+@ui.page("/demo/completion-status")
+async def demo_chip_sets() -> None:
+    await chip_sets_page()
+
+
 @ui.page("/demo/export")
 async def demo_export() -> None:
     habit_list = views.get_session_habit_list()
@@ -102,12 +157,22 @@ async def index_page(
     days = await dummy_days(settings.INDEX_HABIT_DATE_COLUMNS)
     habit_list = await views.get_user_habit_list(user)
     index_page_ui(days, habit_list)
+    refresh_habit_list_when_today_changes(days, habit_list)
+
+    await views.set_user_cookies(user)
 
 
 @ui.page("/gui/add")
 async def add_page(user: User = Depends(current_active_user)) -> None:
     habit_list = await views.get_user_habit_list(user)
     add_page_ui(habit_list)
+
+
+@ui.page("/gui/stats")
+async def stats_page(user: User = Depends(current_active_user)) -> None:
+    habit_list = await views.get_user_habit_list(user)
+    today = await get_user_today_date()
+    stats_page_ui(today, habit_list)
 
 
 @ui.page("/gui/order")
@@ -153,11 +218,29 @@ async def gui_settings(user: User = Depends(current_active_user)) -> None:
     await settings_page(user)
 
 
-@ui.page("/login")
+@ui.page("/gui/tokens")
+async def gui_tokens(user: User = Depends(current_active_user)) -> None:
+    await tokens_page(user)
+
+
+@ui.page("/gui/completion-status")
+async def gui_chip_sets(user: User = Depends(current_active_user)) -> None:
+    await chip_sets_page(user)
+
+
+@ui.page("/login", title="Sign In - Beaver Habit Tracker")
 async def login_page(client: Client) -> Optional[RedirectResponse]:
-    custom_headers()
     if await views.is_gui_authenticated():
         return RedirectResponse(GUI_ROOT_PATH)
+
+    custom_headers(
+        title="Sign In - Beaver Habit Tracker",
+        description="Sign in to your Beaver Habit Tracker account.",
+        robots="noindex, nofollow",
+    )
+
+    # Google One Tap Login
+    google_one_tap_login()
 
     async def try_login():
         if not email.value:
@@ -171,7 +254,6 @@ async def login_page(client: Client) -> Optional[RedirectResponse]:
         user = await user_authenticate(email=email.value, password=password.value)
         if user:
             await views.login_user(user)
-            await views.cache_user_configs(user)
             ui.navigate.to(GUI_ROOT_PATH)
         else:
             ui.notify("email or password wrong!", color="negative")
@@ -194,11 +276,19 @@ async def login_page(client: Client) -> Optional[RedirectResponse]:
                 auth_redirect("Create account", "/register")
 
 
-@ui.page("/register")
+@ui.page("/register", title="Sign Up - Beaver Habit Tracker")
 async def register_page():
-    custom_headers()
     if await views.is_gui_authenticated():
         return RedirectResponse(GUI_ROOT_PATH)
+
+    custom_headers(
+        title="Sign Up - Beaver Habit Tracker",
+        description="Create a free Beaver Habit Tracker account.",
+        robots="noindex, nofollow",
+    )
+
+    # Google One Tap Login
+    google_one_tap_login()
 
     async def try_register():
         if not email.value:
@@ -236,9 +326,13 @@ async def register_page():
             auth_redirect("Sign in", "/login")
 
 
-@ui.page("/reset-password")
+@ui.page("/reset-password", title="Reset Password - Beaver Habit Tracker")
 async def forgot_password_page(user: User = Depends(get_reset_user)):
-    custom_headers()
+    custom_headers(
+        title="Reset Password - Beaver Habit Tracker",
+        description="Reset your Beaver Habit Tracker password.",
+        robots="noindex, nofollow",
+    )
 
     async def try_reset():
         if not password1.value or not password2.value:
@@ -279,33 +373,6 @@ async def get_note_image(image_id: str, user: User = Depends(current_active_user
     return StreamingResponse(io.BytesIO(img.blob), media_type="image/png")
 
 
-if settings.ENABLE_PLAN:
-    from beaverhabits.frontend.paddle_page import PRIVACY, TERMS
-    from beaverhabits.frontend.pricing_page import landing_page
-
-    @ui.page("/")
-    @ui.page("/pricing")
-    async def pricing_page():
-        await landing_page()
-
-    @ui.page("/terms")
-    def terms_page():
-        paddle_page.markdown(TERMS)
-
-    @ui.page("/privacy")
-    def privacy_page():
-        paddle_page.markdown(PRIVACY)
-
-    @ui.page("/admin", include_in_schema=False)
-    async def admin(user: User = Depends(current_admin_user)):
-        await admin_page(user)
-
-    @ui.page("/admin/backup", include_in_schema=False)
-    async def manual_backup(user: User = Depends(current_admin_user)):
-        logger.info(f"Starting backup, triggered by {user.email}")
-        await views.backup_all_users()
-
-
 def init_gui_routes(fastapi_app: FastAPI):
     def handle_exception(exception: Exception):
         if isinstance(exception, HTTPException):
@@ -329,7 +396,10 @@ def init_gui_routes(fastapi_app: FastAPI):
         if response.status_code == 401:
             # root_path = request.scope["root_path"]
             # app.storage.user["referrer_path"] = request.url.path.removeprefix(root_path)
-            return RedirectResponse(request.url_for(login_page.__name__))
+            return RedirectResponse("/login")
+
+        if response.status_code < 400 and app.storage.user.get("auth_token"):
+            maybe_refresh_session(request)
 
         return response
 
@@ -348,10 +418,15 @@ def init_gui_routes(fastapi_app: FastAPI):
     app.on_connect(fetch_user_dark_mode)
     # app.on_connect(views.apply_theme_style)
 
+    session_middleware_kwargs = {
+        "max_age": settings.NICEGUI_SESSION_MAX_AGE_SECONDS,
+        "https_only": settings.NICEGUI_SESSION_HTTPS_ONLY,
+    }
     ui.run_with(
         fastapi_app,
         title=const.PAGE_TITLE,
         storage_secret=settings.NICEGUI_STORAGE_SECRET,
+        session_middleware_kwargs=session_middleware_kwargs,
         favicon="statics/images/favicon.svg",
         dark=settings.DARK_MODE,
         reconnect_timeout=10,

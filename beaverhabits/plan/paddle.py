@@ -59,7 +59,10 @@ async def customer_created(data: dict) -> None:
 
 @callback("transaction.completed")
 async def transaction(data: dict) -> None:
-    customer_id = data["customer_id"]
+    customer_id = data.get("customer_id") or data.get("customer", {}).get("id")
+    if not customer_id:
+        logger.warning("Transaction completed missing customer_id in payload")
+        return
     await crud.update_user_identity(customer_id, data=data, activate=True)
     logger.info(f"Transaction completed for customer_id: {customer_id}")
 
@@ -79,7 +82,7 @@ async def refund(data: dict) -> None:
     logger.info(f"Refund for customer_id: {customer_id}")
 
 
-@router.post("/callback")
+@router.post("/callback", include_in_schema=False)
 async def webhook(data: dict, request: FastAPIRequest) -> dict:
     paddle_request = PaddleRequest(
         body=await request.body(),

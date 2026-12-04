@@ -10,6 +10,10 @@ from beaverhabits.app.db import User
 from beaverhabits.utils import PERIOD_TYPES, D
 
 
+class HabitListNotFoundError(Exception):
+    """The user has no initialized habit list."""
+
+
 class CheckedRecord(Protocol):
     @property
     def day(self) -> datetime.date: ...
@@ -25,6 +29,9 @@ class CheckedRecord(Protocol):
 
     @text.setter
     def text(self, value: str) -> None: ...
+
+    @property
+    def timestamp(self) -> int: ...
 
     def __str__(self):
         return f"{self.day} {'[x]' if self.done else '[ ]'}"
@@ -140,6 +147,12 @@ class Habit[R: CheckedRecord](Protocol):
     def period(self, value: HabitFrequency | None) -> None: ...
 
     @property
+    def chips(self) -> list[str]: ...
+
+    @chips.setter
+    def chips(self, value: list[str]) -> None: ...
+
+    @property
     def ticked_days(self) -> list[datetime.date]: ...
 
     def ticked_count(
@@ -219,6 +232,8 @@ class UserStorage[L: HabitList](Protocol):
 
     async def init_user_habit_list(self, user: User, habit_list: L) -> None: ...
 
+    async def delete_user_habit_list(self, user: User) -> None: ...
+
 
 class HabitListBuilder:
     def __init__(self, habit_list: HabitList):
@@ -255,6 +270,35 @@ class HabitListBuilder:
         habits.sort(key=lambda x: all_status.index(x.status))
 
         return habits
+
+
+def habits_by_tags(active_habits: list[Habit]) -> dict[str, list[Habit]]:
+    tags: list[str] = []
+    for habit in active_habits:
+        for tag in habit.tags:
+            if tag not in tags:
+                tags.append(tag)
+
+    if not tags:
+        return {"": active_habits}
+
+    groups = {
+        tag: [habit for habit in active_habits if tag in habit.tags] for tag in tags
+    }
+    groups["Others"] = [habit for habit in active_habits if not habit.tags]
+    return groups
+
+
+def habits_in_group_order(active_habits: list[Habit]) -> list[Habit]:
+    result: list[Habit] = []
+    seen: set[str] = set()
+    for group in habits_by_tags(active_habits).values():
+        for habit in group:
+            habit_id = str(habit.id)
+            if habit_id not in seen:
+                result.append(habit)
+                seen.add(habit_id)
+    return result
 
 
 @dataclass

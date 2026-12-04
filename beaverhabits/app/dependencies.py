@@ -1,9 +1,7 @@
-import contextvars
-from typing import Annotated, Callable, Optional
+from typing import Annotated, Optional
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.security.utils import get_authorization_scheme_param
-from fastapi_users.jwt import decode_jwt
 from starlette.status import HTTP_401_UNAUTHORIZED
 
 from beaverhabits import views
@@ -12,6 +10,7 @@ from beaverhabits.app.auth import (
     user_from_token,
     user_get_by_email,
 )
+from beaverhabits.app.crud import get_user_by_api_token
 from beaverhabits.app.db import User
 from beaverhabits.configs import settings
 from beaverhabits.logger import logger
@@ -63,6 +62,10 @@ async def current_active_user(
         return user
 
     if credentials and (user := await user_from_token(credentials)):
+        return user
+
+    # Check API token (permanent tokens for integrations)
+    if credentials and (user := await get_user_by_api_token(credentials)):
         return user
 
     # ref: fastapi.security.oauth2.OAuth2PasswordBearer

@@ -3,11 +3,12 @@ from contextlib import contextmanager
 
 from nicegui import background_tasks, ui
 
-from beaverhabits import views
+from beaverhabits import const, views
 from beaverhabits.app.auth import user_logout
 from beaverhabits.configs import settings
-from beaverhabits.frontend import css
+from beaverhabits.frontend import css, icons
 from beaverhabits.frontend.components import (
+    compat_card,
     habit_edit_dialog,
     menu_header,
     menu_icon_button,
@@ -16,7 +17,8 @@ from beaverhabits.frontend.components import (
     separator,
 )
 from beaverhabits.frontend.javascript import PREVENT_CONTEXT_MENU
-from beaverhabits.frontend.menu import add_menu, sort_menu
+from beaverhabits.frontend.menu import add_menu, sort_menu, stats_date_pick_menu
+from beaverhabits.plan import plan
 from beaverhabits.storage.meta import (
     get_root_path,
     is_page_demo,
@@ -24,6 +26,7 @@ from beaverhabits.storage.meta import (
     page_title,
 )
 from beaverhabits.storage.storage import Habit, HabitList
+from beaverhabits.version import IDENTITY
 
 
 def pwa_headers():
@@ -47,26 +50,116 @@ def pwa_headers():
         ui.add_head_html('<link rel="manifest" href="/statics/pwa/manifest.json">')
 
 
-def custom_headers():
+def custom_headers(
+    *,
+    title: str | None = None,
+    description: str | None = None,
+    robots: str | None = None,
+):
+    # Get current page info
+    path = page_path()
+    page_url = "https://beaverhabits.com" + path
+    is_demo_home = path == "/demo"
+    meta_title = title or ("Live Demo - Beaver Habit Tracker" if is_demo_home else const.PAGE_TITLE)
+    meta_description = description or (
+        "Try the interactive Beaver Habit Tracker demo in your browser. Track daily habits without goals, no sign-up required."
+        if is_demo_home
+        else "A minimal habit tracking app without Goals. Track your daily habits with a simple, privacy-focused interface."
+    )
+    meta_robots = robots or ("index, follow" if is_demo_home else "noindex, nofollow")
+
     # SEO meta tags
     ui.add_head_html(
-        '<meta name="description" content="A self-hosted habit tracking app without "Goals"">'
+        f"""
+        <!-- Basic Meta Tags -->
+        <meta name="description" content="{meta_description}">
+        <meta name="keywords" content="habit tracker, habit tracking, self-hosted, productivity, daily habits, habit building, open source">
+        <meta name="author" content="daya0576">
+        <meta name="robots" content="{meta_robots}">
+        <link rel="canonical" href="{page_url}">
+        
+        <!-- Open Graph / Facebook -->
+        <meta property="og:type" content="website">
+        <meta property="og:url" content="{page_url}">
+        <meta property="og:title" content="{meta_title}">
+        <meta property="og:description" content="{meta_description}">
+        <meta property="og:image" content="https://beaverhabits.com/statics/images/apple-touch-icon-v4.png">
+        <meta property="og:site_name" content="Beaver Habit Tracker">
+        
+        <!-- Twitter -->
+        <meta name="twitter:card" content="summary_large_image">
+        <meta name="twitter:url" content="{page_url}">
+        <meta name="twitter:title" content="{meta_title}">
+        <meta name="twitter:description" content="{meta_description}">
+        <meta name="twitter:image" content="https://beaverhabits.com/statics/images/apple-touch-icon-v4.png">
+        
+        <!-- Structured Data (JSON-LD) -->
+        <script type="application/ld+json">
+        {{
+            "@context": "https://schema.org",
+            "@type": "WebApplication",
+            "name": "Beaver Habit Tracker",
+            "url": "https://beaverhabits.com",
+            "description": "A minimal habit tracking app without Goals",
+            "applicationCategory": "ProductivityApplication",
+            "operatingSystem": "Web, iOS, Android",
+            "offers": {{
+                "@type": "Offer",
+                "price": "0",
+                "priceCurrency": "USD"
+            }},
+            "author": {{
+                "@type": "Person",
+                "name": "daya0576",
+                "url": "https://github.com/daya0576"
+            }}
+        }}
+        </script>
+        """
     )
-
-    # Analytics
-    if settings.UMAMI_ANALYTICS_ID:
-        ui.add_head_html(
-            f'<script defer src="https://cloud.umami.is/script.js" data-website-id="{settings.UMAMI_ANALYTICS_ID}"></script>'
-        )
 
     # Long-press event
     ui.add_head_html('<script src="/statics/libs/long-press-event.min.js"></script>')
 
+    # Analytics
+    if settings.UMAMI_ANALYTICS_ID:
+        ui.add_head_html(
+            f'<script defer src="{settings.UMAMI_SCRIPT_URL}" data-website-id="{settings.UMAMI_ANALYTICS_ID}"></script>'
+        )
+
     # Prevent white flash on page load
     ui.add_css(css.WHITE_FLASH_PREVENT)
+    ui.add_css(css.TEXTAREA_CSS)
 
     # prevent context menu
     ui.add_body_html(f"<script>{PREVENT_CONTEXT_MENU}</script>")
+
+    # custom css styles
+    views.apply_theme_style()
+
+
+def show_help_dialog():
+    with ui.context.client.content:
+        with ui.dialog() as dialog:
+            with compat_card().classes("w-[360px]"):
+                title = IDENTITY.replace("/", " ")
+                title = title.split("@")[0] if "@" in title else title
+                ui.label(title).classes("text-lg font-bold")
+                ui.separator()
+
+                items = {
+                    "Documentation": "https://github.com/daya0576/beaverhabits/wiki",
+                    "Supporter": "https://www.beaverhabits.com/pricing",
+                    "YouTube": "https://www.youtube.com/@beaverhabits",
+                    "Bugs & Feature Requests": "https://github.com/daya0576/beaverhabits/issues",
+                }
+
+                with ui.grid(columns=2).classes("gap-2"):
+                    for name, link in items.items():
+                        ui.link(name, link, new_tab=True)
+
+        dialog.props('backdrop-filter="blur(4px)"')
+        dialog.open()
 
 
 @ui.refreshable
@@ -76,12 +169,30 @@ def menu_component():
         add_menu()
         separator()
 
-        # Export & import
-        menu_icon_item("Export", lambda: redirect("export"))
+        with menu_icon_item("Tools", auto_close=False).classes("pr-1"):
+            with ui.item_section().props("side").classes("pl-[1px]"):
+                ui.icon(icons.CHEVRON_RIGHT)
+            with ui.menu().props('anchor="top end" self="top start" auto-close'):
+                # Stats for all habtis
+                menu_icon_item("Reorder", lambda: redirect("order"))
+                separator()
+
+                # Export & import
+                menu_icon_item("Export", lambda: redirect("export"))
+                separator()
+                imp = menu_icon_item("Import", lambda: redirect("import"))
+                if is_page_demo():
+                    imp.classes("disabled")
+                separator()
+
+                # Stats for all habtis
+                menu_icon_item("Stats", lambda: redirect("stats"))
+                separator()
+
         separator()
-        imp = menu_icon_item("Import", lambda: redirect("import"))
-        if is_page_demo():
-            imp.classes("disabled")
+
+        # About page
+        menu_icon_item("Help", show_help_dialog)
         separator()
 
         # Login & Logout
@@ -93,6 +204,7 @@ def layout(
     title: str | None = None,
     habit: Habit | None = None,
     habit_list: HabitList | None = None,
+    page_ui: ui.refreshable | None = None,
 ):
     # Standard headers
     custom_headers()
@@ -114,6 +226,9 @@ def layout(
             elif habit_list and "add" in page_path():
                 with menu_icon_button("sym_o_swap_vert", tooltip="Sort"):
                     sort_menu(habit_list)
+            elif "stats" in page_path() and page_ui:
+                with menu_icon_button("sym_o_expand_content", tooltip="Date"):
+                    stats_date_pick_menu()
 
             with menu_icon_button("sym_o_menu"):
                 menu_component()

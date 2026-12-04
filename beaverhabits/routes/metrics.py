@@ -3,10 +3,16 @@ import gc
 import platform
 import tracemalloc
 
+import nicegui
 import psutil
 from fastapi import APIRouter, FastAPI, HTTPException, status
 from fastapi.responses import Response
 from psutil._common import bytes2human
+
+try:
+    from beaverhabits.version import IDENTITY
+except ImportError:
+    IDENTITY = "unknown"
 
 # fmt: off
 try:
@@ -18,6 +24,18 @@ except ImportError:
 router = APIRouter()
 
 
+def health_payload():
+    loop = asyncio.get_event_loop()
+    return dict(
+        status="OK",
+        loop=loop.__class__.__module__,
+        python_version=platform.python_version(),
+        identity=IDENTITY,
+        ios_sync_supported=True,
+        nicegui_version=nicegui.__version__,
+    )
+
+
 @router.get(
     "/health",
     tags=["healthcheck"],
@@ -26,12 +44,17 @@ router = APIRouter()
     status_code=status.HTTP_200_OK,
 )
 async def health():
-    loop = asyncio.get_event_loop()
-    return dict(
-        status="OK",
-        loop=loop.__class__.__module__,
-        python_version=platform.python_version(),
-    )
+    return health_payload()
+
+
+@router.head(
+    "/health",
+    tags=["healthcheck"],
+    summary="Perform a Health Check without a response body",
+    status_code=status.HTTP_200_OK,
+)
+def health_head():
+    return Response(status_code=status.HTTP_200_OK)
 
 
 METRICS_TEMPLATE = """\
@@ -70,7 +93,9 @@ def init_metrics_routes(app: FastAPI) -> None:
     app.include_router(router)
 
 
-@router.get("/debug/tracemalloc/{action}", summary="Start tracemalloc")
+@router.get(
+    "/debug/tracemalloc/{action}", summary="Start tracemalloc", include_in_schema=False
+)
 def tracemalloc_control(action: str, nframe: int = 25):
     if action == "start":
         tracemalloc.start(nframe)
@@ -83,7 +108,9 @@ def tracemalloc_control(action: str, nframe: int = 25):
         )
 
 
-@router.get("/debug/snapshot", summary="Show top X memory allocations")
+@router.get(
+    "/debug/snapshot", summary="Show top X memory allocations", include_in_schema=False
+)
 def tracemalloc_snapshot(count: int = 20):
     # Check for sensible input
     if count < 1 or count > 100:
@@ -123,7 +150,7 @@ def tracemalloc_snapshot(count: int = 20):
     }
 
 
-@router.get("/debug/heap/{p:path}")
+@router.get("/debug/heap/{p:path}", include_in_schema=False)
 def heap_usage(p: str):
     gc.collect()
 

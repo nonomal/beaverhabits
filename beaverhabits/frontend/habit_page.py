@@ -4,6 +4,7 @@ from contextlib import contextmanager
 
 from nicegui import ui
 
+from beaverhabits.configs import settings
 from beaverhabits.frontend import javascript
 from beaverhabits.frontend.components import (
     CalendarHeatmap,
@@ -19,7 +20,7 @@ from beaverhabits.frontend.css import (
     CHECK_BOX_CSS,
     EXPANSION_CSS,
     HIDE_TIMELINE_TITLE,
-    MARKDOWN_CSS,
+    NOTE_CSS,
 )
 from beaverhabits.frontend.layout import layout, redirect
 from beaverhabits.storage.meta import get_habit_heatmap_path
@@ -39,11 +40,12 @@ def grid(classes: str = ""):
 
 
 @contextmanager
-def card(link: str | None = None, padding: float = 3):
+def card(link: str | None = None, padding: float = 3, width: int | None = 350):
     with ui.card().classes("gap-0 no-shadow items-center") as card:
         card.classes(f"p-{padding}")
         card.classes("w-full break-inside-avoid h-fit")
-        card.style("max-width: 350px")
+        if width is not None:
+            card.style(f"max-width: {width}px")
         if link:
             card.classes("cursor-pointer")
             card.on("click", lambda: redirect(link))
@@ -77,7 +79,9 @@ def habit_page(today: datetime.date, habit: Habit):
             card_title("Notes", "#").tooltip("Press and hold to add notes/descriptions")
             habit_notes(habit)
 
-        if habit.period and habit.period != EVERY_DAY:
+        if habit.period and (
+            habit.period != EVERY_DAY or settings.HABIT_SHOW_EVERY_DAY_STREAKS
+        ):
             with card():
                 card_title("Best Streaks", target)
                 habit_streak(today, habit)
@@ -92,7 +96,7 @@ def habit_page_ui(today: datetime.date, habit: Habit):
         CALENDAR_CSS,
         EXPANSION_CSS,
         HIDE_TIMELINE_TITLE,
-        MARKDOWN_CSS,
+        NOTE_CSS,
     ]
     ui.add_css("\n".join(CUSTOM_CSS))
 
